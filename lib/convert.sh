@@ -23,6 +23,11 @@
 # If NAME.cram already exists, it is not overwritten: it is checked against
 # the BAM and kept if it matches.
 #
+# Aux tags are not part of the read checksums, so cramit also compares the tag
+# types of the first records of the BAM and the CRAM: every tag the BAM has
+# must have reached the CRAM, bar those -x was told to drop. Tag values are
+# left to `cramit deep-check`.
+#
 # Exit status: 0 validated CRAM in place, 1 not converted (input or conversion
 # problem), 2 the CRAM does not match the BAM.
 set -euo pipefail
@@ -175,18 +180,27 @@ same_reads() {
     if ! cmp -s "$LOGDIR/bam.flagstat" "$LOGDIR/cram.flagstat"; then DIFF="flagstat differs (see $LOGDIR/*.flagstat)"; return 1; fi
 }
 
-# Which of the requested tags a file still carries, judged on its first records.
-# A typo in a tag name, or a samtools that ignored -x, would leave every tag in
-# place and pass every other check unnoticed.
+# ── Aux tags: what the BAM has, and what reached the CRAM ─────
+# The CRAM holds the same reads in the same order as its BAM, so the first
+# records of each are the same reads: comparing the tag types found there
+# compares like with like, rather than guessing.
 TAGCHECK_N=100000
-tags_present() {   # file → the requested tags found, in the order they were asked for
+tag_types() {   # file → its distinct aux tag types, sorted, as a comma list
     set +o pipefail
     samtools view -T "$REF" "$1" 2>/dev/null | head -n "$TAGCHECK_N" \
-        | awk -v want=",$REMOVE_TAGS," '
-            { for (i = 12; i <= NF; i++) if (index(want, "," substr($i, 1, 2) ",")) seen[substr($i, 1, 2)] = 1 }
-            END { s = ""; n = split(substr(want, 2, length(want) - 2), w, ",")
-                  for (i = 1; i <= n; i++) if (w[i] in seen) s = s (s == "" ? "" : ",") w[i]
-                  print s }'
+        | awk '{ for (i = 12; i <= NF; i++) t[substr($i, 1, 2)] = 1 }
+               END { for (k in t) print k }' \
+        | LC_ALL=C sort | paste -sd, -
+}
+tags_and() {   # the members of list $1 that are also in list $2, in $1's order
+    local t out="" IFS=,
+    for t in $1; do case ",$2," in *",$t,"*) out="${out:+$out,}$t" ;; esac; done
+    printf '%s\n' "$out"
+}
+tags_not() {   # the members of list $1 that are not in list $2
+    local t out="" IFS=,
+    for t in $1; do case ",$2," in *",$t,"*) ;; *) out="${out:+$out,}$t" ;; esac; done
+    printf '%s\n' "$out"
 }
 
 # Build an index via a temp name, so a killed run never leaves a partial .crai.
@@ -209,10 +223,15 @@ if [ -f "$CRAM" ]; then
         fail 2 existing_cram_differs "the existing CRAM cannot be decoded with this reference: $(first_error "$LOGDIR/cram.read.err")"
     fi
     same_reads || fail 2 existing_cram_differs "the existing CRAM does not match the BAM: $DIFF"
+    # cramit did not write this CRAM and will not change it, so missing tags
+    # are reported rather than treated as a fault of this run.
+    EX_BAM_TAGS=$(tag_types "$BAM"); EX_CRAM_TAGS=$(tag_types "$CRAM")
     if [ -n "$REMOVE_TAGS" ]; then
-        STILL=$(tags_present "$CRAM")
+        STILL=$(tags_and "$REMOVE_TAGS" "$EX_CRAM_TAGS")
         [ -z "$STILL" ] || log "NOTE: this CRAM was not made by this run and still carries $STILL, which this run removes — it is kept as it is"
     fi
+    EX_LOST=$(tags_not "$(tags_not "$EX_BAM_TAGS" "$EX_CRAM_TAGS")" "$REMOVE_TAGS")
+    [ -z "$EX_LOST" ] || log "WARNING: this CRAM does not carry $EX_LOST, which its BAM does. cramit did not write it and cannot fix it; deleting the BAM would lose those tags (cramit deep-check checks it record by record)"
     if [ "$INDEX" != no ] && [ ! -s "$CRAM.crai" ]; then
         if make_index "$CRAM" "$CRAM.crai"; then log "indexed the existing CRAM"
         elif [ "$INDEX" = yes ]; then fail 1 not_sorted "$NOT_SORTED"; fi
@@ -235,16 +254,27 @@ if [ "$RC_WRITE" -ne 0 ] || [ "$RC_PIPE" -ne 0 ]; then
     fail 1 convert_error "writing the CRAM failed: $(first_error "$LOGDIR/cram.write.err")"
 fi
 log "converted"
+
+# ── Aux tags: the ones asked for are gone, and no others went with them ──
+BAM_TAGS=$(tag_types "$BAM"); CRAM_TAGS=$(tag_types "$TMP")
 if [ -n "$REMOVE_TAGS" ]; then
-    WAS=$(tags_present "$BAM"); NOW=$(tags_present "$TMP")
-    [ -z "$NOW" ] || fail 1 tags_not_removed \
-        "asked samtools to remove $REMOVE_TAGS, but the new CRAM still carries $NOW — the CRAM was discarded, the BAM is untouched"
+    STILL=$(tags_and "$REMOVE_TAGS" "$CRAM_TAGS")
+    [ -z "$STILL" ] || fail 1 tags_not_removed \
+        "asked samtools to remove $REMOVE_TAGS, but the new CRAM still carries $STILL — the CRAM was discarded, the BAM is untouched"
+    WAS=$(tags_and "$REMOVE_TAGS" "$BAM_TAGS")
     if [ -z "$WAS" ]; then
         log "remove tags: the BAM's first $TAGCHECK_N reads carry none of $REMOVE_TAGS — nothing was removed (is the tag name right?)"
     else
-        log "remove tags: $WAS were in the BAM, none are left in the CRAM (first $TAGCHECK_N reads of each)"
+        log "remove tags: $WAS were in the BAM, none are left in the CRAM"
     fi
 fi
+# Every other tag the BAM carries must have reached the CRAM. Tag values are
+# not compared here (deep-check does that); a tag type vanishing altogether is
+# what this catches, and that is the failure that would cost a whole cohort.
+LOST=$(tags_not "$(tags_not "$BAM_TAGS" "$CRAM_TAGS")" "$REMOVE_TAGS")
+[ -z "$LOST" ] || fail 2 tags_lost \
+    "the BAM's first $TAGCHECK_N reads carry $LOST, and the CRAM's do not — the CRAM was discarded, the BAM is untouched. Pass --remove-tag $LOST if dropping them is what you want"
+log "aux tags in the CRAM: ${CRAM_TAGS:-none} (checked over the first $TAGCHECK_N reads)"
 
 # ── Index, as far as the read order allows ────────────────────
 case "$INDEX" in

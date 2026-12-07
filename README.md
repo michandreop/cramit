@@ -141,8 +141,9 @@ BAM.
 
 **Before a CRAM is kept**, the BAM and the CRAM must give identical
 `samtools flagstat` output and identical `samtools stats` checksums over every
-read name, sequence and base quality. If they differ, the CRAM is discarded
-and the BAM is left alone.
+read name, sequence and base quality, and every aux tag the BAM carries must
+have reached the CRAM. If anything differs, the CRAM is discarded and the BAM
+is left alone.
 
 **Before a BAM is deleted**, all of these must hold:
 
@@ -152,10 +153,19 @@ and the BAM is left alone.
 - the CRAM passes `samtools quickcheck`;
 - the CRAM lists the same contigs as the BAM.
 
-Positions, CIGAR, mate fields and aux tags (UMIs, methylation `MM`/`ML`, …)
-are kept in the CRAM but are not part of the checksum. `cramit deep-check`
-compares them for a BAM you pick, record by record. The one exception is tags
-you asked cramit to drop with [`--remove-tag`](#dropping-aux-tags-optional).
+Positions, CIGAR, mate fields and the *values* of aux tags are kept in the
+CRAM but are not part of the checksum. What cramit does check, on every BAM,
+is that no tag **type** disappeared: it compares the tags found in the first
+100,000 records of the BAM and of the CRAM — the same reads, since the CRAM
+holds them in the same order — and fails with `tags_lost` if the BAM has a tag
+(a UMI `RX`, methylation `MM`/`ML`, …) that the CRAM does not. That catches a
+whole class of silent loss cheaply; it does not catch a tag whose value
+changed. For that, `cramit deep-check` compares every tag of every record for
+a BAM you pick.
+
+Tags you asked cramit to drop with
+[`--remove-tag`](#dropping-aux-tags-optional) are excluded from that check,
+and checked the other way round: they must be *absent*.
 
 ## Dropping aux tags (optional)
 

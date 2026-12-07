@@ -356,6 +356,47 @@ else
     check "an old run directory deletes without the extra flag" bash -c "[ $rc -eq 0 ] && [ ! -e $Z/bams/plain.bam ]"
 fi
 
+echo "== aux tags are kept"
+# A BAM with tags that must survive, and a samtools shim that quietly drops one
+# while writing the CRAM — the only way a tag can go missing without cramit
+# asking for it, and exactly what this check is for.
+K=$D/kept; mkdir -p $K/bams $K/shim
+S view -h $D/other.bam | awk 'BEGIN{OFS="\t"} /^@/{print;next} {print $0, "RX:Z:ACGTACGT", "MI:Z:" NR}' \
+    | S view -b -o $K/bams/umi.bam -
+cat > $K/shim/samtools <<'SHIM'
+#!/usr/bin/env bash
+if [ "${1:-}" = view ]; then
+    case " $* " in *" -C "*) shift; exec "$REAL_SAMTOOLS" view -x RX "$@" ;; esac
+fi
+exec "$REAL_SAMTOOLS" "$@"
+SHIM
+chmod +x $K/shim/samtools
+export REAL_SAMTOOLS=$(command -v samtools)
+check "tags lost: the shim really drops RX"             bash -c "[ \"\$(PATH=$K/shim:\$PATH REAL_SAMTOOLS=$REAL_SAMTOOLS samtools view -C -T $REF $K/bams/umi.bam 2>/dev/null | grep -c 'RX:Z:')\" = 0 ]"
+
+cramit convert -r $REF -o $K/ok -l $K/l1 -t 1 $K/bams/umi.bam > /dev/null 2>&1; rc=$?
+check "tags kept: a normal conversion passes"           bash -c "[ $rc -eq 0 ] && [ -s $K/ok/umi.cram ]"
+check "tags kept: the log lists the CRAM's tags"        grep -qE 'aux tags in the CRAM: .*MI.*RX|aux tags in the CRAM: .*RX' $K/l1/convert.log
+
+# the shim makes samtools lose RX; cramit must notice and keep the BAM
+( unset CRAMIT_SETUP; export PATH=$K/shim:$PATH
+  "$C/cramit" convert -r $REF -o $K/lost -l $K/l2 -t 1 $K/bams/umi.bam ) > /dev/null 2>&1; rc=$?
+check "tags lost: exit 2 and the CRAM is discarded"     bash -c "[ $rc -eq 2 ] && [ ! -e $K/lost/umi.cram ]"
+check "tags lost: status says tags_lost"                grep -q tags_lost $K/l2/status
+check "tags lost: the BAM is untouched"                 [ -s $K/bams/umi.bam ]
+check "tags lost: the message names the tag"            grep -q 'carry RX' $K/l2/convert.log
+
+# the same loss, but declared with --remove-tag, is not a fault
+( unset CRAMIT_SETUP; export PATH=$K/shim:$PATH
+  "$C/cramit" convert -x RX -r $REF -o $K/decl -l $K/l3 -t 1 $K/bams/umi.bam ) > /dev/null 2>&1; rc=$?
+check "tags lost: declared with --remove-tag, it passes" bash -c "[ $rc -eq 0 ] && [ -s $K/decl/umi.cram ]"
+
+# a CRAM cramit did not write, missing a tag its BAM has: warn, keep, never fix
+mkdir -p $K/pre; cp $K/bams/umi.bam $K/pre/umi.bam
+S view -C -T $REF -x RX -o $K/pre/umi.cram $K/pre/umi.bam
+cramit convert -r $REF -l $K/l4 -t 1 $K/pre/umi.bam > /dev/null 2>&1; rc=$?
+check "tags kept: an existing CRAM missing a tag is reported" bash -c "[ $rc -eq 0 ] && grep -q 'WARNING: this CRAM does not carry RX' $K/l4/convert.log"
+
 echo "== command line"
 check "cramit help"                                     cramit help
 check "unknown command fails"                           not cramit frobnicate
