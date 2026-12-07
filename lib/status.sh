@@ -38,6 +38,7 @@ hint() {
         not_sorted)            echo "sort it (samtools sort) or fix the header's SO tag, then retry with --retry-failed" ;;
         existing_cram_differs) echo "a different CRAM is already at that path — move or delete it, then retry with --retry-failed" ;;
         cram_differs)          echo "the new CRAM did not match and was discarded — retry with --retry-failed; if it happens again, report it" ;;
+        tags_not_removed)      echo "samtools kept tags this run removes — check the samtools version (1.15+ needed for --remove-tag), then retry with --retry-failed" ;;
         timeout)               echo "resubmit with more time: cramit submit -T 48:00:00 RUN" ;;
         out_of_memory)         echo "resubmit with more memory: cramit submit -m 16G RUN" ;;
         cancelled|incomplete)  echo "cramit submit / cramit run picks it up again" ;;

@@ -2,13 +2,18 @@
 # cramit deep-check — compare a BAM and its CRAM record by record, every field
 # and aux tag included.
 #
-# Usage: cramit deep-check [-n N] [-e K] -r REF BAM CRAM
+# Usage: cramit deep-check [-n N] [-e K] [-x TAGS] -r REF BAM CRAM
 #        cramit deep-check [-n N] [-e K] RUN SAMPLE
 #   -r REF  reference the CRAM was made with
-#   RUN SAMPLE  take the BAM, CRAM and reference from a run; SAMPLE is the
-#           BAM's path, its file name (with or without .bam) or its key
+#   RUN SAMPLE  take the BAM, CRAM, reference and removed tags from a run;
+#           SAMPLE is the BAM's path, its file name (with or without .bam)
+#           or its key
 #   -n N    compare only the first N records (default: all)
 #   -e K    show the first K records that differ (default 3)
+#   -x TAGS, --remove-tag TAGS
+#           aux tags the CRAM was written without, e.g. -x BI,BD. They are
+#           then counted as an expected difference instead of a fault. A run
+#           supplies its own list, so -x is only for the BAM CRAM form.
 #
 # The standard validation compares read names, sequences, qualities and flags.
 # deep-check also compares positions, CIGAR, MAPQ, mate fields and aux tags
@@ -23,6 +28,8 @@
 #     the SAM spec says they carry no meaning.
 #   - samtools adds MD and NM tags, computed from the reference, to reads that
 #     had none when it reads a CRAM.
+# With -x (or a run that removes tags), a third one is expected: those tags are
+# in the BAM and not in the CRAM, because cramit was told to drop them.
 #
 # Takes 1 to 1.5 hours per 100 million reads. On SLURM:
 #   sbatch -c 3 --mem 4G -t 8:00:00 --wrap "cramit deep-check RUN SAMPLE"
@@ -32,10 +39,12 @@
 set -uo pipefail
 source "$CRAMIT_HOME/lib/common.sh"
 
-REF=""; N=0; EX=3
-while getopts "r:n:e:h" opt; do
+REF=""; N=0; EX=3; RMTAGS=""; RM_SET=0
+expand_remove_tag "$@"; set -- ${CRAMIT_ARGV[@]+"${CRAMIT_ARGV[@]}"}
+while getopts "r:n:e:x:h" opt; do
     case $opt in
         r) REF="$OPTARG" ;; n) N="$OPTARG" ;; e) EX="$OPTARG" ;;
+        x) RMTAGS="$OPTARG"; RM_SET=1 ;;
         h) show_usage "$0" ;; *) show_usage "$0" 2 ;;
     esac
 done
@@ -47,12 +56,14 @@ err() { echo "cramit: $*" >&2; exit 2; }
 
 if [ -z "$REF" ] && [ -f "$1/cramit.conf" ]; then
     load_run "$1"
+    [ "$RM_SET" -eq 1 ] || RMTAGS="$REMOVE_TAGS"
     row=$(find_sample "$2") || exit 2
     IFS=$'\t' read -r _ BAM CRAM <<< "$row"
 else
     [ -n "$REF" ] || err "give -r REF BAM CRAM, or RUN SAMPLE"
     BAM="$1"; CRAM="$2"
 fi
+[ -z "$RMTAGS" ] || RMTAGS=$(check_tags "$RMTAGS") || exit 2
 for f in "$BAM" "$CRAM" "$REF"; do [ -f "$f" ] || err "not found: $f"; done
 ( need_samtools ) >/dev/null 2>&1 || err "samtools not found — put it on PATH, or set CRAMIT_SETUP"
 need_samtools
@@ -66,7 +77,9 @@ samtools view -T "$REF" "$CRAM" > "$T/cram" 2> "$T/cram.err" & pb=$!
 
 # Records side by side: BAM record \001 CRAM record. When one file runs out
 # first, its side is empty.
-paste -d $'\001' "$T/bam" "$T/cram" | awk -F'\001' -v limit="$N" -v ex="$EX" -v early="$T/early" '
+paste -d $'\001' "$T/bam" "$T/cram" \
+  | awk -F'\001' -v limit="$N" -v ex="$EX" -v early="$T/early" \
+        -v rmtags="${RMTAGS:+,$RMTAGS,}" -v rmlist="$RMTAGS" '
 function sorted(r, from, to,   i, j, t, s, v, k) {
     k = 0
     for (i = from; i <= to; i++) { v = r[i]; j = k; while (j > 0 && t[j] > v) { t[j+1] = t[j]; j-- } t[j+1] = v; k++ }
@@ -75,7 +88,7 @@ function sorted(r, from, to,   i, j, t, s, v, k) {
 function cut_(s) { return length(s) > 120 ? substr(s, 1, 117) "..." : s }
 function tagdiff(   i, x, y, s) {
     delete x; delete y; s = ""
-    for (i = 12; i <= na; i++) x[a[i]] = 1
+    for (i = 1; i <= nbt; i++) x[bt[i]] = 1
     for (i = 1; i <= nc; i++) y[c[i]] = 1
     for (i in x) if (!(i in y)) s = s "\n        only in BAM:  " cut_(i)
     for (i in y) if (!(i in x)) s = s "\n        only in CRAM: " cut_(i)
@@ -109,9 +122,16 @@ BEGIN {
         d[fname[f]]++; note(fname[f])
     }
     if (dropped) norm++
+    # expected: tags cramit was told to remove are in the BAM, not in the CRAM
+    nbt = 0; rmd = 0
+    for (i = 12; i <= na; i++) {
+        if (rmtags != "" && index(rmtags, "," substr(a[i], 1, 2) ",")) { rmd = 1; continue }
+        bt[++nbt] = a[i]
+    }
+    if (rmd) removed++
     # expected: the CRAM reader adds MD/NM tags to reads that had none
     md = 0; nm = 0
-    for (i = 12; i <= na; i++) { p = substr(a[i], 1, 3); if (p == "MD:") md = 1; else if (p == "NM:") nm = 1 }
+    for (i = 1; i <= nbt; i++) { p = substr(bt[i], 1, 3); if (p == "MD:") md = 1; else if (p == "NM:") nm = 1 }
     nc = 0; add = 0
     for (i = 12; i <= nb; i++) {
         p = substr(b[i], 1, 3)
@@ -119,7 +139,7 @@ BEGIN {
         c[++nc] = b[i]
     }
     if (add) added++
-    if (sorted(a, 12, na) != sorted(c, 1, nc)) { d["tags"]++; note("tags") }
+    if (sorted(bt, 1, nbt) != sorted(c, 1, nc)) { d["tags"]++; note("tags") }
     if (bad != "") {
         other++
         if (other <= ex) {
@@ -137,11 +157,14 @@ END {
     if (limit && recs >= limit) scope = " (the first " limit ")"
     printf "  records compared        %d%s\n", recs, scope
     printf "  unmapped reads          %d\n", unmapped
-    if (norm || added) {
+    if (norm || added || removed) {
         print "  expected differences (see docs/SPECIAL_CASES.md):"
-        if (norm)  printf "    unmapped reads whose CIGAR/MAPQ CRAM does not store  %d (CIGAR %d, MAPQ %d)\n", norm, cig, mq
-        if (added) printf "    reads given MD/NM tags by the CRAM reader            %d\n", added
+        if (norm)    printf "    unmapped reads whose CIGAR/MAPQ CRAM does not store  %d (CIGAR %d, MAPQ %d)\n", norm, cig, mq
+        if (added)   printf "    reads given MD/NM tags by the CRAM reader            %d\n", added
+        if (removed) { lbl = "reads whose tags cramit removed (" rmlist ")"
+                       printf "    %-53s%d\n", lbl, removed }
     }
+    if (rmtags != "" && !removed) printf "  note: no read carried %s — nothing was there to remove\n", rmlist
     printf "  records that differ     %d\n", other
     for (k in d) printf "    %-8s %d\n", k, d[k]
     if (shown != "") printf "  first differences:%s\n", shown
@@ -150,7 +173,7 @@ END {
         if (sa != "") printf "        BAM:  %s\n        CRAM: %s\n", cut_(sa), cut_(sb)
     }
     if (other || stop != "") { print "DIFFERENT"; exit 1 }
-    if (norm || added) print "IDENTICAL apart from the expected differences above"
+    if (norm || added || removed) print "IDENTICAL apart from the expected differences above"
     else print "IDENTICAL"
     exit 0
 }' > "$T/report"

@@ -19,6 +19,7 @@ Every case is decided per BAM. A problem with one BAM never stops the others.
 | `not_sorted` | status | Header says sorted, reads are not | [Not really sorted](#header-says-sorted-but-the-reads-are-not) |
 | `existing_cram_differs` | status | A different CRAM is already next to the BAM | [CRAM already there](#a-cram-is-already-next-to-the-bam) |
 | `cram_differs` | status | New CRAM didn't match its BAM (rare) | [Validation failed](#validation-failed) |
+| `tags_not_removed` | status | samtools kept tags the run removes | [Dropped tags](#tags-you-asked-cramit-to-drop) |
 | `timeout`, `out_of_memory` | status | SLURM stopped the job | [Time and memory](#time-limit-or-out-of-memory) |
 | `incomplete`, `cancelled` | status | Job ended without a result | [Stopped jobs](#stopped-jobs) |
 | `convert_error`, `validate_error`, `internal_error` | status | Something else went wrong | read `RUN/samples/<key>/convert.log` |
@@ -52,7 +53,8 @@ the index if the reads turn out to be sorted.
 **What happens.** CRAM keeps every field and aux tag (`RG`, `MD`/`NM`, UMI
 tags like `RX`/`MI`, methylation `MM`/`ML`, ...). But validation compares
 read names, sequences, qualities and flags only. A changed position, CIGAR
-or tag would therefore not be noticed.
+or tag would therefore not be noticed. The one case where a tag is missing on
+purpose is `--remove-tag`; see "Tags you asked cramit to drop" below.
 
 **What to do.** Before deleting, deep-check a few BAMs: at least one per
 aligner or pipeline version in the folder (`samtools view -H x.bam | grep
@@ -69,7 +71,7 @@ sbatch -c 3 --mem 4G -t 8:00:00 --wrap "cramit deep-check RUN sample"   # on SLU
 It reads both files to the end (1 to 1.5 hours per 100 million reads), counts
 the differences by field, shows the first few, and exits with 0 (identical),
 1 (different) or 2 (could not read a file). Tags are compared regardless of
-their order. Two differences are expected and listed separately; see the
+their order. Some differences are expected and listed separately; see the
 next section.
 
 ### What CRAMs change on purpose
@@ -90,6 +92,60 @@ to a few percent of the unmapped reads in older data.
 **`MD` and `NM` tags appear.** When samtools reads a CRAM, it computes `MD`
 and `NM` from the reference and adds them to every mapped read that has
 none. If the BAM had them, they come back unchanged.
+
+**Tags you asked cramit to drop.** Only when the run (or the `convert` call)
+was given `--remove-tag`. Those tags are in the BAM and not in the CRAM
+because cramit was told to leave them out, so deep-check counts the reads
+that carried them and still reports IDENTICAL:
+
+```
+  expected differences (see docs/SPECIAL_CASES.md):
+    reads whose tags cramit removed (BI,BD)              41532104
+```
+
+deep-check learns the list from the run. For a BAM and CRAM outside a run,
+give it yourself, or every read will be reported as different:
+
+```bash
+cramit deep-check RUN sample                                        # from the run
+cramit deep-check -x BI,BD -r ref.fa.gz sample.bam sample.cram      # outside a run
+```
+
+### Tags you asked cramit to drop
+
+**What happens.** `cramit scan --remove-tag BI,BD` (or the same option on
+`cramit convert`) writes every CRAM of the run without those aux tags. It is
+off by default. The usual reason is GATK BQSR's `BI` and `BD`: one character
+per base each, often a larger share of the file than the reads.
+
+The reads themselves are untouched, so validation is unchanged and means
+exactly what it did before. What changes is that the CRAM is no longer a
+complete copy of the BAM, and **the tags cannot be recovered from it**.
+
+cramit checks the option did what you asked:
+
+- a tag that is not a valid two-character SAM tag is refused;
+- samtools is probed before the run starts, because a samtools older than
+  1.15 takes only one tag from `-x` and would silently keep the rest;
+- after each CRAM is written, its first 100,000 records are checked for the
+  tags. If any survived, the CRAM is discarded and the BAM left alone, with
+  the reason `tags_not_removed`;
+- the log says whether the BAM carried the tags at all, so a mistyped tag
+  name shows up as "nothing was removed" instead of passing unnoticed;
+- `samtools` records its `-x` in the CRAM's `@PG` line, so months later the
+  CRAM still says what was dropped:
+  `samtools view -H sample.cram | grep '^@PG'`.
+
+**What to do.** Decide once, per run — `scan` refuses to change the list
+afterwards, since CRAMs already written cannot be changed and the run would
+hold two kinds of file. When the BAMs are deleted the tags go with them, so
+`delete-bams` names them and needs `--accept-removed-tags` as well as
+`--force`.
+
+Worth dropping: `BI`/`BD`, and `MD`/`NM` (any CRAM reader recomputes those).
+Not worth dropping: anything carrying data you cannot regenerate — UMI tags
+(`RX`, `MI`), methylation (`MM`/`ML`), duplex consensus tags. `RG` would
+leave the `@RG` header lines pointing at nothing; cramit warns if you ask.
 
 ### Symlinked BAMs
 

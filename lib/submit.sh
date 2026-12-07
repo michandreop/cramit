@@ -37,7 +37,9 @@ if [ "${1:-}" = --task ]; then
     IFS=$'\t' read -r KEY BAM _ < <(sed -n "${SLURM_ARRAY_TASK_ID}p" "$3")
     [ -n "${BAM:-}" ] || die "no BAM at line $SLURM_ARRAY_TASK_ID of $3"
     export CRAMIT_WHERE="slurm:${SLURM_ARRAY_JOB_ID}_${SLURM_ARRAY_TASK_ID}"
-    exec bash "$CRAMIT_HOME/lib/convert.sh" -r "$REF" -l "$RUN/samples/$KEY" -t "${SLURM_CPUS_PER_TASK:-4}" "$BAM"
+    XOPT=(); [ -z "${REMOVE_TAGS:-}" ] || XOPT=(-x "$REMOVE_TAGS")
+    exec bash "$CRAMIT_HOME/lib/convert.sh" -r "$REF" -l "$RUN/samples/$KEY" -t "${SLURM_CPUS_PER_TASK:-4}" \
+        ${XOPT[@]+"${XOPT[@]}"} "$BAM"
 fi
 
 # ── Submit mode ───────────────────────────────────────────────
@@ -103,6 +105,8 @@ printf '  %-15s %s\n' \
     "sbatch options"  "$SO" \
     "samtools"        "$ST" \
     "job logs"        "$RUN/slurm/<job>_<task>.out and .err"
+[ -z "${REMOVE_TAGS:-}" ] || printf '  %-15s %s\n' \
+    "remove tags"     "$REMOVE_TAGS — dropped from every CRAM, and gone for good once the BAMs are deleted"
 
 if [ "$DRY" -eq 1 ]; then
     echo ""

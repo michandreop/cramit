@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 # cramit delete-bams — delete the BAMs whose CRAM has been validated.
 #
-# Usage: cramit delete-bams [--force] RUN
-#   (no option)  dry run: list what would be deleted, delete nothing
-#   --force      delete
+# Usage: cramit delete-bams [--force] [--accept-removed-tags] RUN
+#   (no option)           dry run: list what would be deleted, delete nothing
+#   --force               delete
+#   --accept-removed-tags only needed when the run was set up with
+#                         --remove-tag: confirms you accept that those tags go
+#                         with the BAMs and cannot be recovered from the CRAMs
 #
 # Every check is redone on disk at the moment of deletion. A BAM (and its
 # .bai) is deleted only if ALL of these hold:
@@ -13,13 +16,19 @@
 #   4. the CRAM passes samtools quickcheck
 #   5. the CRAM lists the same contigs (names and lengths) as the BAM
 # Each decision is written to RUN/delete-bams.<time>.<pid>.log.
+#
+# These checks say the CRAM holds the same reads as the BAM. They say nothing
+# about aux tags the run was told to drop: if RUN removes tags, deleting the
+# BAMs is the moment those tags are lost for good, so it has to be confirmed
+# with --accept-removed-tags.
 set -uo pipefail
 source "$CRAMIT_HOME/lib/common.sh"
 
-FORCE=0; ARGS=()
+FORCE=0; ACCEPT_RM=0; ARGS=()
 while [ $# -gt 0 ]; do
     case "$1" in
         --force) FORCE=1; shift ;;
+        --accept-removed-tags) ACCEPT_RM=1; shift ;;
         -h|--help) show_usage "$0" ;;
         -*) die "unknown option: $1" ;;
         *) ARGS+=("$1"); shift ;;
@@ -29,8 +38,23 @@ done
 load_run "${ARGS[0]}"
 need_samtools
 
+# The CRAMs of this run are missing tags on purpose. Deleting the BAMs is what
+# makes that permanent, so say it plainly and have it confirmed.
+if [ -n "${REMOVE_TAGS:-}" ]; then
+    echo ""
+    echo "  ┌─ this run removes aux tags ─────────────────────────────────"
+    echo "  │  tags dropped from every CRAM:  $REMOVE_TAGS"
+    echo "  │  The CRAMs hold every read of their BAM, but not these tags."
+    echo "  │  Deleting the BAMs is the point at which they are lost."
+    echo "  └─────────────────────────────────────────────────────────────"
+    if [ "$FORCE" -eq 1 ] && [ "$ACCEPT_RM" -eq 0 ]; then
+        die "add --accept-removed-tags to confirm you accept losing $REMOVE_TAGS, or drop --force to see the list first"
+    fi
+fi
+
 LOG="$RUN/delete-bams.$(date +%Y%m%d_%H%M%S).$$.log"
 { echo "# cramit delete-bams  $(date '+%F %T')  mode: $([ $FORCE -eq 1 ] && echo DELETE || echo DRY-RUN)"
+  [ -z "${REMOVE_TAGS:-}" ] || echo "# these CRAMs were written without the aux tags: $REMOVE_TAGS"
   echo "# action <TAB> reason <TAB> bam"; } > "$LOG" || die "cannot write $LOG"
 
 contigs() { awk -F'\t' '$1=="@SQ"{sn="";ln=""; for(i=2;i<=NF;i++){if($i~/^SN:/)sn=$i; else if($i~/^LN:/)ln=$i} print sn"\t"ln}'; }

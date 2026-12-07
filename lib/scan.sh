@@ -1,10 +1,16 @@
 #!/usr/bin/env bash
 # cramit scan — find the BAMs, check each one, and set up a run directory.
 #
-# Usage: cramit scan -r REF -o RUN [-j JOBS] BAM_DIR | BAM_LIST
+# Usage: cramit scan -r REF -o RUN [-j JOBS] [-x TAGS] BAM_DIR | BAM_LIST
 #   -r REF   reference FASTA the BAMs were aligned to (one reference per run)
 #   -o RUN   run directory to create: lists, logs and progress live here
 #   -j JOBS  BAMs checked in parallel (default 8)
+#   -x TAGS, --remove-tag TAGS
+#            drop these aux tags from every CRAM of this run, e.g. -x BI,BD
+#            (default: keep every tag). The setting is stored in the run, so
+#            run, submit and redo all use it. THIS LOSES DATA: the tags are not
+#            recoverable from the CRAM, so deleting the BAMs later discards
+#            them for good. One list per run — scan refuses to change it.
 #
 # BAM_DIR is searched recursively for *.bam (symlinks are skipped). BAM_LIST
 # is a text file with one BAM path per line.
@@ -21,10 +27,12 @@
 set -euo pipefail
 source "$CRAMIT_HOME/lib/common.sh"
 
-REF=""; RUN_ARG=""; JOBS=8
-while getopts "r:o:j:h" opt; do
+REF=""; RUN_ARG=""; JOBS=8; REMOVE_TAGS=""
+expand_remove_tag "$@"; set -- ${CRAMIT_ARGV[@]+"${CRAMIT_ARGV[@]}"}
+while getopts "r:o:j:x:h" opt; do
     case $opt in
         r) REF="$OPTARG" ;; o) RUN_ARG="$OPTARG" ;; j) JOBS="$OPTARG" ;;
+        x) REMOVE_TAGS="$OPTARG" ;;
         h) show_usage "$0" ;; *) show_usage "$0" 1 ;;
     esac
 done
@@ -37,9 +45,19 @@ IN="$1"; REF=$(abspath "$REF"); RUN=$(abspath "${RUN_ARG%/}")
 need_samtools
 index_reference "$REF"
 
+if [ -n "$REMOVE_TAGS" ]; then
+    REMOVE_TAGS=$(check_tags "$REMOVE_TAGS")
+    check_remove_tag_support
+fi
+
 if [ -f "$RUN/cramit.conf" ]; then
     OLD_REF=$(source "$RUN/cramit.conf"; echo "$REF")
     [ "$OLD_REF" = "$REF" ] || die "$RUN was set up with reference $OLD_REF — use a new run directory for another reference"
+    # Changing the list now would leave the run holding CRAMs of two kinds.
+    OLD_TAGS=$(REMOVE_TAGS=""; source "$RUN/cramit.conf"; echo "$REMOVE_TAGS")
+    if [ "$(tags_key "$OLD_TAGS")" != "$(tags_key "$REMOVE_TAGS")" ]; then
+        die "$RUN removes ${OLD_TAGS:-no tags} and you asked for ${REMOVE_TAGS:-no tags} — CRAMs made earlier cannot be changed, so use a new run directory"
+    fi
 fi
 mkdir -p "$RUN/samples" "$RUN/slurm"
 
@@ -140,7 +158,7 @@ rm -f "$RUN/.found"
   awk -F'\t' -v OFS='\t' '$1=="OK"{c=$8; sub(/\.bam$/, ".cram", c); print $7, $8, c}' "$RUN/.checked"; } > "$RUN/samples.tsv"
 awk -F'\t' -v OFS='\t' '$1!="OK"{print $1, $2, $8}' "$RUN/.checked" > "$RUN/attention.txt"
 rm -f "$RUN/.checked"
-printf 'REF=%q\n' "$REF" > "$RUN/cramit.conf"
+{ printf 'REF=%q\n' "$REF"; printf 'REMOVE_TAGS=%q\n' "$REMOVE_TAGS"; } > "$RUN/cramit.conf"
 
 # ── Summary ───────────────────────────────────────────────────
 NOK=$(( $(wc -l < "$RUN/samples.tsv") - 1 ))
@@ -149,6 +167,7 @@ NOK=$(( $(wc -l < "$RUN/samples.tsv") - 1 ))
     echo "cramit scan  $(date '+%F %T')"
     echo "  BAMs found $WHERE: $N ($(human_bytes "$(awk -F'\t' 'NR>1{s+=$5} END{printf "%d", s}' "$RUN/preflight.tsv")"))"
     echo "  reference: $REF"
+    [ -z "$REMOVE_TAGS" ] || echo "  remove tags: $REMOVE_TAGS    (dropped from every CRAM — deleting the BAMs later discards them for good)"
     echo ""
     echo "  ready to convert: $NOK    → $RUN/samples.tsv"
     echo "  set aside:        $(wc -l < "$RUN/attention.txt")    → $RUN/attention.txt"

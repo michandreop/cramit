@@ -282,6 +282,80 @@ check "deep-check: unreadable reference → exit 2"       [ $rc -eq 2 ]
 cramit deep-check -n 100 $R2 a > $X/dc4.out; rc=$?
 check "deep-check RUN SAMPLE: takes BAM, CRAM, reference from the run" bash -c "[ $rc -eq 0 ] && grep -q 'the first 100' $X/dc4.out && grep -q \"BAM   $B2/a.bam\" $X/dc4.out"
 
+echo "== remove-tag"
+# samtools before 1.15 takes only one tag from -x, and cramit refuses to use
+# --remove-tag at all there, so these tests have nothing to check.
+printf '@HD\tVN:1.6\nr1\t4\t*\t0\t0\t*\t*\t0\t0\tACGT\tIIII\tZA:Z:a\tZB:Z:b\n' > $D/rmprobe.sam
+if S view -x ZA,ZB $D/rmprobe.sam | grep -qE 'Z[AB]:'; then
+    echo "SKIP  remove-tag: $(samtools --version | head -1) ignores a comma-separated --remove-tag list"
+else
+    Y=$D/rmtag; mkdir -p $Y/bams $Y/keep
+    # a BAM with GATK BQSR's BI/BD tags, and an RX tag that must survive them
+    S view -h $D/other.bam | awk 'BEGIN{OFS="\t"} /^@/{print;next}
+        { b = ""; for (i = 1; i <= length($10); i++) b = b "C"
+          print $0, "RX:Z:ACGTACGT", "BI:Z:" b, "BD:Z:" b }' | S view -b -o $Y/bams/bqsr.bam -
+    cp $Y/bams/bqsr.bam $Y/keep/bqsr.bam
+
+    # ── one BAM at a time ─────────────────────────────────────────
+    cramit convert -r $REF -o $Y/full -l $Y/l1 -t 1 $Y/keep/bqsr.bam > /dev/null 2>&1
+    cramit convert -x BI,BD -r $REF -o $Y/cut -l $Y/l2 -t 1 $Y/bams/bqsr.bam > /dev/null 2>&1; rc=$?
+    check "convert -x: exit 0, CRAM written"                bash -c "[ $rc -eq 0 ] && [ -s $Y/cut/bqsr.cram ]"
+    check "convert -x: BI and BD are gone"                  bash -c "[ \"\$(samtools view -T $REF $Y/cut/bqsr.cram 2>/dev/null | grep -cE 'B[ID]:Z:')\" = 0 ]"
+    check "convert -x: other tags are kept"                 bash -c "[ \"\$(samtools view -T $REF $Y/cut/bqsr.cram 2>/dev/null | grep -cE 'RX:Z:ACGTACGT')\" = \"\$(samtools view -c $Y/bams/bqsr.bam 2>/dev/null)\" ]"
+    check "convert -x: every read is still there"           bash -c "[ \"\$(samtools view -c -T $REF $Y/cut/bqsr.cram 2>/dev/null)\" = \"\$(samtools view -c $Y/bams/bqsr.bam 2>/dev/null)\" ]"
+    check "convert -x: the CRAM is smaller than with tags"  bash -c "[ \$(stat -c%s $Y/cut/bqsr.cram) -lt \$(stat -c%s $Y/full/bqsr.cram) ]"
+    check "convert -x: the removal is in the log"           grep -q 'REMOVE TAGS: BI,BD' $Y/l2/convert.log
+    check "convert -x: and is confirmed on the CRAM"        grep -q 'none are left in the CRAM' $Y/l2/convert.log
+    check "convert -x: samtools records -x in the CRAM @PG" bash -c "samtools view -H -T $REF $Y/cut/bqsr.cram 2>/dev/null | grep -q -- '-x BI,BD'"
+    check "convert --remove-tag: the long form too"         cramit convert --remove-tag BI -r $REF -o $Y/cut2 -l $Y/l3 -t 1 $Y/bams/bqsr.bam
+    cramit convert -x ZZ -r $REF -o $Y/cut3 -l $Y/l4 -t 1 $Y/bams/bqsr.bam > /dev/null 2>&1; rc=$?
+    check "convert -x: a tag not in the BAM is no error"    bash -c "[ $rc -eq 0 ] && grep -q 'nothing was removed' $Y/l4/convert.log"
+    check "convert -x: a bad tag name is refused"           not cramit convert -x BIG -r $REF -o $Y/cut4 -t 1 $Y/bams/bqsr.bam
+
+    # ── a whole run ───────────────────────────────────────────────
+    cramit scan -x BI,BD -r $REF -o $Y/run $Y/bams > /dev/null 2>&1
+    check "scan -x: the list is stored in the run"          bash -c "grep -q 'REMOVE_TAGS=' $Y/run/cramit.conf && [ \"\$(. $Y/run/cramit.conf; echo \$REMOVE_TAGS)\" = BI,BD ]"
+    check "scan -x: and named in the summary"               grep -q 'remove tags: BI,BD' $Y/run/scan_summary.txt
+    check "scan: the same tags in another order are the same list" cramit scan -x BD,BI,BI -r $REF -o $Y/run $Y/bams
+    check "scan: another list on the same run is refused"   not cramit scan -x BI -r $REF -o $Y/run $Y/bams
+    check "scan: dropping the list on the same run is refused" not cramit scan -r $REF -o $Y/run $Y/bams
+    check "scan -x: a bad tag name is refused"              not cramit scan -x B -r $REF -o $Y/bad $Y/bams
+    cramit submit -n $Y/run > $Y/sub.out 2>&1
+    check "submit -n: the plan names the tags"              grep -q 'remove tags' $Y/sub.out
+    cramit run -t 1 $Y/run > /dev/null 2>&1
+    check "run: uses the run's list"                        bash -c "[ \"\$(samtools view -T $REF $Y/bams/bqsr.cram 2>/dev/null | grep -cE 'B[ID]:Z:')\" = 0 ]"
+    check "run: the BAM is validated all the same"          bash -c "[ \"\$(cut -f1 $Y/run/samples/$(key $Y/bams/bqsr.bam)/status)\" = ok ]"
+
+    # ── deep-check knows what was removed ─────────────────────────
+    cramit deep-check $Y/run bqsr > $Y/dc.out 2>&1; rc=$?
+    check "deep-check: a run's removed tags are expected"   bash -c "[ $rc -eq 0 ] && grep -qE 'tags cramit removed \((BI,BD|BD,BI)\)' $Y/dc.out && grep -q '^IDENTICAL apart' $Y/dc.out"
+    cramit deep-check -r $REF $Y/bams/bqsr.bam $Y/bams/bqsr.cram > $Y/dc2.out 2>&1; rc=$?
+    check "deep-check: without -x they are a difference"    bash -c "[ $rc -eq 1 ] && grep -q 'only in BAM:  B' $Y/dc2.out"
+    cramit deep-check -x BI,BD -r $REF $Y/bams/bqsr.bam $Y/bams/bqsr.cram > /dev/null 2>&1
+    check "deep-check -x: given on the command line"        [ $? -eq 0 ]
+    cramit deep-check -x ZZ -r $REF $Y/bams/bqsr.bam $Y/bams/bqsr.cram > $Y/dc3.out 2>&1
+    check "deep-check -x: says when no read carried them"   grep -q 'nothing was there to remove' $Y/dc3.out
+
+    # ── deleting the BAMs has to be confirmed ─────────────────────
+    cramit delete-bams $Y/run > $Y/db1.out 2>&1
+    check "delete-bams: a dry run warns about the tags"     bash -c "grep -q 'this run removes aux tags' $Y/db1.out && [ -e $Y/bams/bqsr.bam ]"
+    cramit delete-bams --force $Y/run > $Y/db2.out 2>&1; rc=$?
+    check "delete-bams --force alone is refused"            bash -c "[ $rc -ne 0 ] && [ -e $Y/bams/bqsr.bam ]"
+    cramit delete-bams --force --accept-removed-tags $Y/run > $Y/db3.out 2>&1; rc=$?
+    check "delete-bams --accept-removed-tags deletes"       bash -c "[ $rc -eq 0 ] && [ ! -e $Y/bams/bqsr.bam ] && [ -s $Y/bams/bqsr.cram ]"
+    check "delete-bams: the log records the removal"        bash -c "grep -qh 'written without the aux tags' $Y/run/delete-bams.*.log"
+
+    # ── a run from before --remove-tag existed ────────────────────
+    Z=$D/notags; mkdir -p $Z/bams; cp $D/other.bam $Z/bams/plain.bam
+    cramit scan -r $REF -o $Z/run $Z/bams > /dev/null 2>&1
+    printf 'REF=%s\n' "$REF" > $Z/run/cramit.conf      # exactly what cramit 2.0.0 wrote
+    cramit run -t 1 $Z/run > /dev/null 2>&1
+    check "an old run directory still converts"             bash -c "[ \"\$(cut -f1 $Z/run/samples/$(key $Z/bams/plain.bam)/status)\" = ok ]"
+    check "an old run directory keeps every tag"            bash -c "[ \"\$(samtools view -T $REF $Z/bams/plain.cram 2>/dev/null | head -1 | grep -c 'RG:Z:')\" = 1 ]"
+    cramit delete-bams --force $Z/run > /dev/null 2>&1; rc=$?
+    check "an old run directory deletes without the extra flag" bash -c "[ $rc -eq 0 ] && [ ! -e $Z/bams/plain.bam ]"
+fi
+
 echo "== command line"
 check "cramit help"                                     cramit help
 check "unknown command fails"                           not cramit frobnicate

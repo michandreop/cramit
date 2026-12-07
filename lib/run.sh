@@ -34,17 +34,20 @@ if [ "$N" -eq 0 ]; then
     exit 0
 fi
 echo "converting $N BAM(s), $PAR at a time, $THREADS thread(s) each"
+[ -z "${REMOVE_TAGS:-}" ] || echo "removing aux tags: $REMOVE_TAGS (set up by cramit scan — it cannot be undone once the BAMs go)"
 
 run_one() {
-    local key bam st
+    local key bam st xopt=()
     IFS=$'\t' read -r key bam _ <<< "$1"
-    bash "$CRAMIT_HOME/lib/convert.sh" -r "$REF" -l "$RUN/samples/$key" -t "$THREADS" "$bam" > /dev/null 2>&1 || true
+    [ -z "${REMOVE_TAGS:-}" ] || xopt=(-x "$REMOVE_TAGS")
+    bash "$CRAMIT_HOME/lib/convert.sh" -r "$REF" -l "$RUN/samples/$key" -t "$THREADS" \
+        ${xopt[@]+"${xopt[@]}"} "$bam" > /dev/null 2>&1 || true
     st=$(cut -f1,2 "$RUN/samples/$key/status" 2>/dev/null | tr '\t' ' ')
     case "$st" in ok*) st=done ;; "failed "*) st="failed: ${st#failed }" ;; *) st="stopped" ;; esac
     printf '%s  %-24s %s\n' "$(date +%T)" "$st" "$bam"
 }
 export -f run_one
-export RUN REF THREADS
+export RUN REF THREADS REMOVE_TAGS
 
 printf '%s\n' "$TODO" | xargs -d '\n' -P "$PAR" -I{} bash -c 'run_one "$1"' _ {}
 echo ""

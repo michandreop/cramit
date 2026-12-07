@@ -1,7 +1,7 @@
 # Helpers shared by the cramit commands. Sourced, not run.
 #
 # A run directory (made by `cramit scan`) holds:
-#   cramit.conf          the reference for this run
+#   cramit.conf          the reference for this run, and any tags to remove
 #   samples.tsv          BAMs to convert: key <TAB> bam <TAB> cram
 #   preflight.tsv        the checks for every BAM found
 #   attention.txt        BAMs set aside by scan, with the reason
@@ -44,6 +44,7 @@ index_reference() {
 load_run() {
     RUN=$(abspath "${1%/}")
     [ -f "$RUN/cramit.conf" ] || die "$RUN is not a cramit run directory — create it with: cramit scan"
+    REMOVE_TAGS=""          # a run set up before --remove-tag existed has no such line
     # shellcheck source=/dev/null
     source "$RUN/cramit.conf"
 }
@@ -121,6 +122,62 @@ find_sample() {   # name
     if [ "$n" -eq 0 ]; then warn "no BAM in $RUN matches '$1'"; return 1; fi
     if [ "$n" -gt 1 ]; then warn "'$1' matches $n BAMs — name one by its key: $(cut -f1 <<< "$hits" | tr '\n' ' ')"; return 1; fi
     printf '%s\n' "$hits"
+}
+
+# ── Removing aux tags (--remove-tag) ──────────────────────────
+# REMOVE_TAGS is a comma-separated list of SAM tags (e.g. "BI,BD") that the
+# user asked cramit to drop while writing the CRAM. Empty means keep every tag,
+# which is the default and the only behaviour cramit had before.
+
+# Check a user-supplied list and return it without blanks or duplicates.
+check_tags() {   # "BI, BD,BI" → "BI,BD"
+    local raw="$1" t out="" IFS=,
+    raw="${raw//[[:space:]]/}"
+    [ -n "$raw" ] || die "--remove-tag needs at least one tag, e.g. --remove-tag BI,BD"
+    for t in $raw; do
+        [[ "$t" =~ ^[A-Za-z][A-Za-z0-9]$ ]] \
+            || die "not a SAM tag: '$t' — a tag is two characters, e.g. BI (lists go as BI,BD)"
+        case ",$out," in *",$t,"*) continue ;; esac
+        out="${out:+$out,}$t"
+    done
+    case ",$out," in
+        *,RG,*) warn "--remove-tag RG: read groups will be lost, and the CRAM's @RG header lines will refer to nothing" ;;
+    esac
+    printf '%s\n' "$out"
+}
+
+# The same tags in any order give the same key, so that BI,BD and BD,BI count
+# as one list. Only for comparing: the list itself keeps the order it was given.
+tags_key() { printf '%s' "$1" | tr ',' '\n' | LC_ALL=C sort | paste -sd, -; }
+
+# Rewrite --remove-tag VALUE and --remove-tag=VALUE to -x VALUE, so that the
+# commands using getopts accept the long form too. Result in CRAMIT_ARGV.
+expand_remove_tag() {
+    CRAMIT_ARGV=()
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --remove-tag)   [ $# -ge 2 ] || die "--remove-tag needs a value, e.g. --remove-tag BI,BD"
+                            CRAMIT_ARGV+=(-x "$2"); shift 2 ;;
+            --remove-tag=*) CRAMIT_ARGV+=(-x "${1#*=}"); shift ;;
+            *)              CRAMIT_ARGV+=("$1"); shift ;;
+        esac
+    done
+}
+
+# samtools must really honour -x with a comma-separated list: an older samtools
+# takes one tag only, and an -x that is quietly ignored would leave every tag in
+# place while cramit reported success. Probed once, on three made-up tags.
+check_remove_tag_support() {
+    local probe out
+    probe=$(mktemp "${TMPDIR:-/tmp}/cramit-probe.XXXXXX") || die "cannot write a temporary file"
+    printf '@HD\tVN:1.6\nr1\t4\t*\t0\t0\t*\t*\t0\t0\tACGT\tIIII\tZA:Z:a\tZB:Z:b\tZC:Z:c\n' > "$probe"
+    out=$(samtools view -x ZA,ZB "$probe" 2>/dev/null)
+    rm -f "$probe"
+    case "$out" in
+        *ZA:*|*ZB:*) die "this samtools ignores a comma-separated --remove-tag list ($(samtools --version | head -1)) — cramit needs samtools 1.15 or newer for --remove-tag" ;;
+        *ZC:Z:c*)    return 0 ;;
+        *)           die "samtools view -x did not behave as expected ($(samtools --version | head -1)) — cannot use --remove-tag safely" ;;
+    esac
 }
 
 human_bytes() { awk -v b="$1" 'BEGIN{ split("B KiB MiB GiB TiB PiB", u); i = 1

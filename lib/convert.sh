@@ -1,11 +1,19 @@
 #!/usr/bin/env bash
 # cramit convert — convert one BAM to CRAM and prove the CRAM holds the same reads.
 #
-# Usage: cramit convert -r REF [-o OUTDIR] [-l LOGDIR] [-t THREADS] BAM
+# Usage: cramit convert -r REF [-o OUTDIR] [-l LOGDIR] [-t THREADS]
+#                      [-x TAGS] BAM
 #   -r REF      reference FASTA the BAM was aligned to (.fa, or bgzipped .fa.gz)
 #   -o OUTDIR   write the CRAM here (default: next to the BAM, as NAME.cram)
 #   -l LOGDIR   log, stats and status file (default: ./cramit_logs/<name>__<hash>)
 #   -t THREADS  threads (default: $SLURM_CPUS_PER_TASK, else 4)
+#   -x TAGS, --remove-tag TAGS
+#               drop these aux tags from the CRAM, e.g. -x BI,BD (default: keep
+#               every tag). The reads themselves are untouched, so validation
+#               still compares every read name, base and quality. cramit checks
+#               afterwards that the tags really are gone. THIS LOSES DATA: the
+#               tags cannot be recovered from the CRAM, so a BAM deleted later
+#               takes them with it.
 #
 # The BAM is read once: the same stream feeds the CRAM writer, samtools stats
 # and samtools flagstat. The new CRAM is then decoded once for its own stats
@@ -20,10 +28,12 @@
 set -euo pipefail
 source "$CRAMIT_HOME/lib/common.sh"
 
-REF=""; OUTDIR=""; LOGDIR=""; THREADS="${SLURM_CPUS_PER_TASK:-4}"
-while getopts "r:o:l:t:h" opt; do
+REF=""; OUTDIR=""; LOGDIR=""; THREADS="${SLURM_CPUS_PER_TASK:-4}"; REMOVE_TAGS=""
+expand_remove_tag "$@"; set -- ${CRAMIT_ARGV[@]+"${CRAMIT_ARGV[@]}"}
+while getopts "r:o:l:t:x:h" opt; do
     case $opt in
         r) REF="$OPTARG" ;; o) OUTDIR="$OPTARG" ;; l) LOGDIR="$OPTARG" ;; t) THREADS="$OPTARG" ;;
+        x) REMOVE_TAGS="$OPTARG" ;;
         h) show_usage "$0" ;; *) show_usage "$0" 1 ;;
     esac
 done
@@ -41,6 +51,14 @@ mkdir -p "$LOGDIR"
 
 need_samtools
 index_reference "$REF"
+
+# The CRAM writer's -x arguments, empty when no tag is to be removed.
+XOPT=()
+if [ -n "$REMOVE_TAGS" ]; then
+    REMOVE_TAGS=$(check_tags "$REMOVE_TAGS")
+    check_remove_tag_support
+    XOPT=(-x "$REMOVE_TAGS")
+fi
 
 log() { printf '%s  %s\n' "$(date '+%F %T')" "$*" | tee -a "$LOG"; }
 
@@ -82,6 +100,7 @@ trap 'exit 130' INT
 log "BAM:  $BAM"
 log "CRAM: $CRAM"
 log "REF:  $REF"
+[ -z "$REMOVE_TAGS" ] || log "REMOVE TAGS: $REMOVE_TAGS — dropped from the CRAM, and not recoverable from it"
 log "$(samtools --version | head -1), $THREADS threads, ${CRAMIT_WHERE:-local:$(hostname):$$}"
 
 # ── Inspect the BAM header ────────────────────────────────────
@@ -124,7 +143,7 @@ one_pass() {   # tag input [cram_out]
         # 1 decompression thread is plenty; CRAM encoding gets the rest
         samtools view -h -u -@ 1 "$in" 2> "$LOGDIR/$tag.read.err" \
             | tee "$FIFO/s" "$FIFO/f" \
-            | samtools view -C -T "$REF" --output-fmt-option version=3.0 -@ "$THREADS" -o "$out" - 2> "$LOGDIR/cram.write.err"
+            | samtools view -C -T "$REF" ${XOPT[@]+"${XOPT[@]}"} --output-fmt-option version=3.0 -@ "$THREADS" -o "$out" - 2> "$LOGDIR/cram.write.err"
         p=("${PIPESTATUS[@]}"); RC_WRITE=${p[2]}
     else
         samtools view -h -u -@ "$THREADS" -T "$REF" "$in" 2> "$LOGDIR/$tag.read.err" | tee "$FIFO/s" > "$FIFO/f"
@@ -156,6 +175,20 @@ same_reads() {
     if ! cmp -s "$LOGDIR/bam.flagstat" "$LOGDIR/cram.flagstat"; then DIFF="flagstat differs (see $LOGDIR/*.flagstat)"; return 1; fi
 }
 
+# Which of the requested tags a file still carries, judged on its first records.
+# A typo in a tag name, or a samtools that ignored -x, would leave every tag in
+# place and pass every other check unnoticed.
+TAGCHECK_N=100000
+tags_present() {   # file → the requested tags found, in the order they were asked for
+    set +o pipefail
+    samtools view -T "$REF" "$1" 2>/dev/null | head -n "$TAGCHECK_N" \
+        | awk -v want=",$REMOVE_TAGS," '
+            { for (i = 12; i <= NF; i++) if (index(want, "," substr($i, 1, 2) ",")) seen[substr($i, 1, 2)] = 1 }
+            END { s = ""; n = split(substr(want, 2, length(want) - 2), w, ",")
+                  for (i = 1; i <= n; i++) if (w[i] in seen) s = s (s == "" ? "" : ",") w[i]
+                  print s }'
+}
+
 # Build an index via a temp name, so a killed run never leaves a partial .crai.
 # samtools index fails when the reads are not in position order.
 make_index() {   # cram final_crai
@@ -176,6 +209,10 @@ if [ -f "$CRAM" ]; then
         fail 2 existing_cram_differs "the existing CRAM cannot be decoded with this reference: $(first_error "$LOGDIR/cram.read.err")"
     fi
     same_reads || fail 2 existing_cram_differs "the existing CRAM does not match the BAM: $DIFF"
+    if [ -n "$REMOVE_TAGS" ]; then
+        STILL=$(tags_present "$CRAM")
+        [ -z "$STILL" ] || log "NOTE: this CRAM was not made by this run and still carries $STILL, which this run removes — it is kept as it is"
+    fi
     if [ "$INDEX" != no ] && [ ! -s "$CRAM.crai" ]; then
         if make_index "$CRAM" "$CRAM.crai"; then log "indexed the existing CRAM"
         elif [ "$INDEX" = yes ]; then fail 1 not_sorted "$NOT_SORTED"; fi
@@ -198,6 +235,16 @@ if [ "$RC_WRITE" -ne 0 ] || [ "$RC_PIPE" -ne 0 ]; then
     fail 1 convert_error "writing the CRAM failed: $(first_error "$LOGDIR/cram.write.err")"
 fi
 log "converted"
+if [ -n "$REMOVE_TAGS" ]; then
+    WAS=$(tags_present "$BAM"); NOW=$(tags_present "$TMP")
+    [ -z "$NOW" ] || fail 1 tags_not_removed \
+        "asked samtools to remove $REMOVE_TAGS, but the new CRAM still carries $NOW — the CRAM was discarded, the BAM is untouched"
+    if [ -z "$WAS" ]; then
+        log "remove tags: the BAM's first $TAGCHECK_N reads carry none of $REMOVE_TAGS — nothing was removed (is the tag name right?)"
+    else
+        log "remove tags: $WAS were in the BAM, none are left in the CRAM (first $TAGCHECK_N reads of each)"
+    fi
+fi
 
 # ── Index, as far as the read order allows ────────────────────
 case "$INDEX" in
