@@ -44,7 +44,8 @@ index_reference() {
 load_run() {
     RUN=$(abspath "${1%/}")
     [ -f "$RUN/cramit.conf" ] || die "$RUN is not a cramit run directory — create it with: cramit scan"
-    REMOVE_TAGS=""          # a run set up before --remove-tag existed has no such line
+    REMOVE_TAGS=""          # a run set up before these options existed has no such line
+    CHECK_TAG_VALUES=0
     # shellcheck source=/dev/null
     source "$RUN/cramit.conf"
 }
@@ -150,16 +151,17 @@ check_tags() {   # "BI, BD,BI" → "BI,BD"
 # as one list. Only for comparing: the list itself keeps the order it was given.
 tags_key() { printf '%s' "$1" | tr ',' '\n' | LC_ALL=C sort | paste -sd, -; }
 
-# Rewrite --remove-tag VALUE and --remove-tag=VALUE to -x VALUE, so that the
-# commands using getopts accept the long form too. Result in CRAMIT_ARGV.
-expand_remove_tag() {
+# Rewrite the long options to the short ones getopts understands, so that both
+# spellings work. Result in CRAMIT_ARGV.
+expand_long_opts() {
     CRAMIT_ARGV=()
     while [ $# -gt 0 ]; do
         case "$1" in
-            --remove-tag)   [ $# -ge 2 ] || die "--remove-tag needs a value, e.g. --remove-tag BI,BD"
-                            CRAMIT_ARGV+=(-x "$2"); shift 2 ;;
-            --remove-tag=*) CRAMIT_ARGV+=(-x "${1#*=}"); shift ;;
-            *)              CRAMIT_ARGV+=("$1"); shift ;;
+            --remove-tag)       [ $# -ge 2 ] || die "--remove-tag needs a value, e.g. --remove-tag BI,BD"
+                                CRAMIT_ARGV+=(-x "$2"); shift 2 ;;
+            --remove-tag=*)     CRAMIT_ARGV+=(-x "${1#*=}"); shift ;;
+            --check-tag-values) CRAMIT_ARGV+=(-V); shift ;;
+            *)                  CRAMIT_ARGV+=("$1"); shift ;;
         esac
     done
 }

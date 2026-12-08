@@ -23,9 +23,11 @@ A folder (or list) of BAMs:
 One BAM:
   cramit convert -r REF BAM                    convert + validate one BAM
 
-Extra check:
+Extra checks:
   cramit deep-check RUN SAMPLE                 compare every field of every record
   cramit deep-check -r REF BAM CRAM            ... for a BAM outside a run
+  cramit scan -V ... | cramit convert -V ...   also prove every aux tag VALUE
+                                               survived, for every BAM
 
 Dropping aux tags (optional, and it loses data):
   cramit scan -x BI,BD -r REF -o RUN BAM_DIR   write every CRAM of the run

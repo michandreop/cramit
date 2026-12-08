@@ -35,11 +35,13 @@ if [ "$N" -eq 0 ]; then
 fi
 echo "converting $N BAM(s), $PAR at a time, $THREADS thread(s) each"
 [ -z "${REMOVE_TAGS:-}" ] || echo "removing aux tags: $REMOVE_TAGS (set up by cramit scan — it cannot be undone once the BAMs go)"
+[ "${CHECK_TAG_VALUES:-0}" -eq 0 ] || echo "checking aux tag values over every record (-V)"
 
 run_one() {
     local key bam st xopt=()
     IFS=$'\t' read -r key bam _ <<< "$1"
     [ -z "${REMOVE_TAGS:-}" ] || xopt=(-x "$REMOVE_TAGS")
+    [ "${CHECK_TAG_VALUES:-0}" -eq 0 ] || xopt+=(-V)
     bash "$CRAMIT_HOME/lib/convert.sh" -r "$REF" -l "$RUN/samples/$key" -t "$THREADS" \
         ${xopt[@]+"${xopt[@]}"} "$bam" > /dev/null 2>&1 || true
     st=$(cut -f1,2 "$RUN/samples/$key/status" 2>/dev/null | tr '\t' ' ')
@@ -47,7 +49,7 @@ run_one() {
     printf '%s  %-24s %s\n' "$(date +%T)" "$st" "$bam"
 }
 export -f run_one
-export RUN REF THREADS REMOVE_TAGS
+export RUN REF THREADS REMOVE_TAGS CHECK_TAG_VALUES
 
 printf '%s\n' "$TODO" | xargs -d '\n' -P "$PAR" -I{} bash -c 'run_one "$1"' _ {}
 echo ""

@@ -7,6 +7,12 @@
 #   -o OUTDIR   write the CRAM here (default: next to the BAM, as NAME.cram)
 #   -l LOGDIR   log, stats and status file (default: ./cramit_logs/<name>__<hash>)
 #   -t THREADS  threads (default: $SLURM_CPUS_PER_TASK, else 4)
+#   -V, --check-tag-values
+#               also prove every aux tag VALUE survived, over the whole file.
+#               Off by default: it is taken from the stream the stats already
+#               come from, so neither file is read twice, and costs about 40%
+#               more wall-clock and 70% more CPU. MD and NM are left out (a
+#               CRAM reader makes those up for reads that had none).
 #   -x TAGS, --remove-tag TAGS
 #               drop these aux tags from the CRAM, e.g. -x BI,BD (default: keep
 #               every tag). The reads themselves are untouched, so validation
@@ -26,19 +32,19 @@
 # Aux tags are not part of the read checksums, so cramit also compares the tag
 # types of the first records of the BAM and the CRAM: every tag the BAM has
 # must have reached the CRAM, bar those -x was told to drop. Tag values are
-# left to `cramit deep-check`.
+# left to `cramit deep-check`, or to -V here.
 #
 # Exit status: 0 validated CRAM in place, 1 not converted (input or conversion
 # problem), 2 the CRAM does not match the BAM.
 set -euo pipefail
 source "$CRAMIT_HOME/lib/common.sh"
 
-REF=""; OUTDIR=""; LOGDIR=""; THREADS="${SLURM_CPUS_PER_TASK:-4}"; REMOVE_TAGS=""
-expand_remove_tag "$@"; set -- ${CRAMIT_ARGV[@]+"${CRAMIT_ARGV[@]}"}
-while getopts "r:o:l:t:x:h" opt; do
+REF=""; OUTDIR=""; LOGDIR=""; THREADS="${SLURM_CPUS_PER_TASK:-4}"; REMOVE_TAGS=""; CHECK_TAG_VALUES=0
+expand_long_opts "$@"; set -- ${CRAMIT_ARGV[@]+"${CRAMIT_ARGV[@]}"}
+while getopts "r:o:l:t:x:Vh" opt; do
     case $opt in
         r) REF="$OPTARG" ;; o) OUTDIR="$OPTARG" ;; l) LOGDIR="$OPTARG" ;; t) THREADS="$OPTARG" ;;
-        x) REMOVE_TAGS="$OPTARG" ;;
+        x) REMOVE_TAGS="$OPTARG" ;; V) CHECK_TAG_VALUES=1 ;;
         h) show_usage "$0" ;; *) show_usage "$0" 1 ;;
     esac
 done
@@ -64,6 +70,19 @@ if [ -n "$REMOVE_TAGS" ]; then
     check_remove_tag_support
     XOPT=(-x "$REMOVE_TAGS")
 fi
+
+# -V: a digest of every record's tags, taken from the stream that already feeds
+# samtools stats, so no file is read a second time. MD and NM are left out
+# because a CRAM reader invents them for reads that had none, and the two sides
+# are hashed independently, so nothing could tell an invented one from a real
+# one. Tags are sorted within each record, since CRAM stores them in its own
+# order; sorting awk's fields in place and letting it rebuild the line is about
+# twice as fast as assembling a string by hand.
+TAGSKIP="MD,NM${REMOVE_TAGS:+,$REMOVE_TAGS}"
+TAGSORT='NF < 2 { print; next }
+{ for (i = 2; i <= NF; i++) { v = $i; j = i - 1
+      while (j > 0 && $j > v) { $(j+1) = $j; j-- } $(j+1) = v } print }'
+[ "$CHECK_TAG_VALUES" -eq 0 ] || check_remove_tag_support
 
 log() { printf '%s  %s\n' "$(date '+%F %T')" "$*" | tee -a "$LOG"; }
 
@@ -106,6 +125,7 @@ log "BAM:  $BAM"
 log "CRAM: $CRAM"
 log "REF:  $REF"
 [ -z "$REMOVE_TAGS" ] || log "REMOVE TAGS: $REMOVE_TAGS — dropped from the CRAM, and not recoverable from it"
+[ "$CHECK_TAG_VALUES" -eq 0 ] || log "checking aux tag values over the whole file (-V)"
 log "$(samtools --version | head -1), $THREADS threads, ${CRAMIT_WHERE:-local:$(hostname):$$}"
 
 # ── Inspect the BAM header ────────────────────────────────────
@@ -139,24 +159,32 @@ fi
 # Sets RC_READ RC_PIPE RC_WRITE RC_STATS RC_FLAGSTAT.
 FIFO=$(mktemp -d "${TMPDIR:-/tmp}/cramit.XXXXXX")
 one_pass() {   # tag input [cram_out]
-    local tag="$1" in="$2" out="${3:-}" ps pf p
-    rm -f "$FIFO/s" "$FIFO/f"; mkfifo "$FIFO/s" "$FIFO/f"
+    local tag="$1" in="$2" out="${3:-}" ps pf pt p tees
+    rm -f "$FIFO/s" "$FIFO/f" "$FIFO/t"; mkfifo "$FIFO/s" "$FIFO/f"
     samtools stats - < "$FIFO/s" > "$LOGDIR/$tag.stats" 2> "$LOGDIR/$tag.stats.err" & ps=$!
     samtools flagstat - < "$FIFO/f" > "$LOGDIR/$tag.flagstat" 2> "$LOGDIR/$tag.flagstat.err" & pf=$!
+    tees=("$FIFO/s" "$FIFO/f"); pt=""
+    if [ "$CHECK_TAG_VALUES" -eq 1 ]; then
+        mkfifo "$FIFO/t"
+        { samtools view -x "$TAGSKIP" - < "$FIFO/t" 2> "$LOGDIR/$tag.tags.err" \
+            | cut -f12- | awk "$TAGSORT" | md5sum > "$LOGDIR/$tag.tagsum"; } & pt=$!
+        tees+=("$FIFO/t")
+    fi
     set +e
     if [ -n "$out" ]; then
         # 1 decompression thread is plenty; CRAM encoding gets the rest
         samtools view -h -u -@ 1 "$in" 2> "$LOGDIR/$tag.read.err" \
-            | tee "$FIFO/s" "$FIFO/f" \
+            | tee "${tees[@]}" \
             | samtools view -C -T "$REF" ${XOPT[@]+"${XOPT[@]}"} --output-fmt-option version=3.0 -@ "$THREADS" -o "$out" - 2> "$LOGDIR/cram.write.err"
         p=("${PIPESTATUS[@]}"); RC_WRITE=${p[2]}
     else
-        samtools view -h -u -@ "$THREADS" -T "$REF" "$in" 2> "$LOGDIR/$tag.read.err" | tee "$FIFO/s" > "$FIFO/f"
+        samtools view -h -u -@ "$THREADS" -T "$REF" "$in" 2> "$LOGDIR/$tag.read.err" | tee "${tees[@]}" > /dev/null
         p=("${PIPESTATUS[@]}"); RC_WRITE=0
     fi
     RC_READ=${p[0]}; RC_PIPE=${p[1]}
     wait "$ps"; RC_STATS=$?
     wait "$pf"; RC_FLAGSTAT=$?
+    RC_TAGSUM=0; [ -z "$pt" ] || { wait "$pt"; RC_TAGSUM=$?; }
     set -e
 }
 
@@ -167,6 +195,9 @@ check_bam_pass() {
     fi
     if [ "$RC_STATS" -ne 0 ] || [ "$RC_FLAGSTAT" -ne 0 ]; then
         fail 1 validate_error "samtools stats/flagstat failed on the BAM: $(first_error "$LOGDIR/bam.stats.err")"
+    fi
+    if [ "$RC_TAGSUM" -ne 0 ]; then
+        fail 1 validate_error "could not digest the BAM's tags: $(first_error "$LOGDIR/bam.tags.err")"
     fi
 }
 
@@ -203,6 +234,21 @@ tags_not() {   # the members of list $1 that are not in list $2
     printf '%s\n' "$out"
 }
 
+# Same tag values? Only with -V. The digest covers every record of both files,
+# so unlike the sampled type check it also catches a tag whose value changed.
+same_tags() {
+    local a b
+    [ "$CHECK_TAG_VALUES" -eq 1 ] || return 0
+    if [ "$RC_TAGSUM" -ne 0 ]; then
+        DIFF="could not digest the CRAM's tags: $(first_error "$LOGDIR/cram.tags.err")"; return 1
+    fi
+    a=$(cut -d' ' -f1 "$LOGDIR/bam.tagsum" 2>/dev/null); b=$(cut -d' ' -f1 "$LOGDIR/cram.tagsum" 2>/dev/null)
+    if [ -z "$a" ] || [ -z "$b" ]; then DIFF="no tag digest was written"; return 1; fi
+    if [ "$a" != "$b" ]; then
+        DIFF="aux tag values differ (BAM $a, CRAM $b) — cramit deep-check shows which records"; return 1
+    fi
+}
+
 # Build an index via a temp name, so a killed run never leaves a partial .crai.
 # samtools index fails when the reads are not in position order.
 make_index() {   # cram final_crai
@@ -223,6 +269,7 @@ if [ -f "$CRAM" ]; then
         fail 2 existing_cram_differs "the existing CRAM cannot be decoded with this reference: $(first_error "$LOGDIR/cram.read.err")"
     fi
     same_reads || fail 2 existing_cram_differs "the existing CRAM does not match the BAM: $DIFF"
+    same_tags  || fail 2 existing_cram_differs "the existing CRAM does not match the BAM: $DIFF"
     # cramit did not write this CRAM and will not change it, so missing tags
     # are reported rather than treated as a fault of this run.
     EX_BAM_TAGS=$(tag_types "$BAM"); EX_CRAM_TAGS=$(tag_types "$CRAM")
@@ -296,6 +343,8 @@ if [ "$RC_READ" -ne 0 ] || [ "$RC_STATS" -ne 0 ] || [ "$RC_FLAGSTAT" -ne 0 ]; th
     fail 1 validate_error "decoding the new CRAM failed: $(first_error "$LOGDIR/cram.read.err")"
 fi
 same_reads || fail 2 cram_differs "$DIFF — the CRAM was discarded, the BAM is untouched"
+same_tags  || fail 2 tags_differ "$DIFF — the CRAM was discarded, the BAM is untouched"
+[ "$CHECK_TAG_VALUES" -eq 0 ] || log "aux tag values match over every record"
 
 # ── Publish: index first, CRAM last (the CRAM's presence marks completion) ──
 if [ -f "$TMP.crai" ]; then mv -f "$TMP.crai" "$CRAM.crai"; else rm -f "$CRAM.crai"; fi

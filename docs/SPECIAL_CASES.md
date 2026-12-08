@@ -21,6 +21,7 @@ Every case is decided per BAM. A problem with one BAM never stops the others.
 | `cram_differs` | status | New CRAM didn't match its BAM (rare) | [Validation failed](#validation-failed) |
 | `tags_not_removed` | status | samtools kept tags the run removes | [Dropped tags](#tags-you-asked-cramit-to-drop) |
 | `tags_lost` | status | A tag in the BAM did not reach the CRAM | [Tag values](#tag-values-and-other-fields-are-not-part-of-validation) |
+| `tags_differ` | status | `-V`: a tag value differs | [Tag values](#tag-values-and-other-fields-are-not-part-of-validation) |
 | `timeout`, `out_of_memory` | status | SLURM stopped the job | [Time and memory](#time-limit-or-out-of-memory) |
 | `incomplete`, `cancelled` | status | Job ended without a result | [Stopped jobs](#stopped-jobs) |
 | `convert_error`, `validate_error`, `internal_error` | status | Something else went wrong | read `RUN/samples/<key>/convert.log` |
@@ -59,9 +60,21 @@ or the CRAM is discarded with the reason `tags_lost`. Because the CRAM holds
 the same reads in the same order, those are the same records on both sides.
 
 What that does **not** cover is a changed position, CIGAR, or a tag whose
-value changed while the tag itself is still there. The one case where a tag
-is missing on purpose is `--remove-tag`; see "Tags you asked cramit to drop"
-below.
+value changed while the tag itself is still there.
+
+**Checking tag values as well.** `cramit scan -V` (or `cramit convert -V`,
+long form `--check-tag-values`) digests the tags of every record of the BAM
+and of the CRAM and compares them, so a changed value fails the conversion
+with `tags_differ`. The digest rides on the stream that already feeds
+`samtools stats`, so no file is read twice; allow about 40% more wall-clock
+and 70% more CPU. Tags are sorted within each record, since CRAM stores them
+in its own order, and `MD`/`NM` are left out because a CRAM reader invents
+them for reads that had none. Off by default — turn it on for data whose tags
+you cannot regenerate. It tells you *that* the tags differ; deep-check tells
+you which records.
+
+The one case where a tag is missing on purpose is `--remove-tag`; see "Tags
+you asked cramit to drop" below.
 
 **What to do.** Before deleting, deep-check a few BAMs: at least one per
 aligner or pipeline version in the folder (`samtools view -H x.bam | grep
@@ -331,8 +344,9 @@ CRAM goes next to its own BAM, and the log folders are named
 `samtools flagstat` output and identical `samtools stats` `CHK` checksums,
 which cover every read name, sequence and base quality. So no read was lost,
 added or changed in any of those. On top of that, no aux tag type present in
-the BAM is missing from the CRAM. Not covered: tag values, positions, CIGAR
-(see above) and the header text (samtools adds a `@PG` line).
+the BAM is missing from the CRAM, and with `-V`, every tag value matches too.
+Not covered: positions, CIGAR, and tag values without `-V` (see above), and
+the header text (samtools adds a `@PG` line).
 
 **Reading the CRAMs later.** A CRAM needs its reference to be decoded. Keep
 the reference at a stable path, or make it findable through htslib's

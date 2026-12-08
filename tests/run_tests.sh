@@ -286,7 +286,9 @@ echo "== remove-tag"
 # samtools before 1.15 takes only one tag from -x, and cramit refuses to use
 # --remove-tag at all there, so these tests have nothing to check.
 printf '@HD\tVN:1.6\nr1\t4\t*\t0\t0\t*\t*\t0\t0\tACGT\tIIII\tZA:Z:a\tZB:Z:b\n' > $D/rmprobe.sam
-if S view -x ZA,ZB $D/rmprobe.sam | grep -qE 'Z[AB]:'; then
+TAGOPT_OK=1
+S view -x ZA,ZB $D/rmprobe.sam | grep -qE 'Z[AB]:' && TAGOPT_OK=0
+if [ $TAGOPT_OK -eq 0 ]; then
     echo "SKIP  remove-tag: $(samtools --version | head -1) ignores a comma-separated --remove-tag list"
 else
     Y=$D/rmtag; mkdir -p $Y/bams $Y/keep
@@ -396,6 +398,49 @@ mkdir -p $K/pre; cp $K/bams/umi.bam $K/pre/umi.bam
 S view -C -T $REF -x RX -o $K/pre/umi.cram $K/pre/umi.bam
 cramit convert -r $REF -l $K/l4 -t 1 $K/pre/umi.bam > /dev/null 2>&1; rc=$?
 check "tags kept: an existing CRAM missing a tag is reported" bash -c "[ $rc -eq 0 ] && grep -q 'WARNING: this CRAM does not carry RX' $K/l4/convert.log"
+
+echo "== check-tag-values"
+if [ $TAGOPT_OK -eq 0 ]; then
+    echo "SKIP  check-tag-values: $(samtools --version | head -1) ignores a comma-separated -x list"
+else
+V=$D/tagval; mkdir -p $V/bams $V/pre
+S view -h $D/other.bam | awk 'BEGIN{OFS="\t"} /^@/{print;next} {print $0, "RX:Z:ACGTACGT", "MI:Z:" NR}' \
+    | S view -b -o $V/bams/umi.bam -
+cp $V/bams/umi.bam $V/pre/umi.bam
+# the same reads, with one base of one UMI changed: invisible to flagstat and CHK
+S view -h $V/bams/umi.bam | awk 'BEGIN{OFS="\t"} /^@/{print;next} {n++} n==500{sub(/RX:Z:ACGTACGT/,"RX:Z:ACGTACGA")} {print}' \
+    | S view -C -T $REF -o $V/pre/umi.cram -
+
+cramit convert -V -r $REF -o $V/good -l $V/l1 -t 1 $V/bams/umi.bam > /dev/null 2>&1; rc=$?
+check "-V: a faithful CRAM passes"                      bash -c "[ $rc -eq 0 ] && grep -q 'aux tag values match over every record' $V/l1/convert.log"
+check "-V: a digest is written for both sides"          bash -c "[ -s $V/l1/bam.tagsum ] && [ -s $V/l1/cram.tagsum ]"
+check "-V: the two digests agree"                       bash -c "[ \"\$(cat $V/l1/bam.tagsum)\" = \"\$(cat $V/l1/cram.tagsum)\" ]"
+
+cramit convert -r $REF -l $V/l2 -t 1 $V/pre/umi.bam > /dev/null 2>&1; rc=$?
+check "without -V: a changed tag value is not noticed"  [ $rc -eq 0 ]
+check "-V is off by default (no digest taken)"          bash -c "[ ! -e $V/l2/bam.tagsum ]"
+cramit convert -V -r $REF -l $V/l3 -t 1 $V/pre/umi.bam > /dev/null 2>&1; rc=$?
+check "-V: a changed tag value is caught"               bash -c "[ $rc -eq 2 ] && grep -q 'aux tag values differ' $V/l3/convert.log"
+check "-V: the BAM is left alone"                       [ -s $V/pre/umi.bam ]
+
+cramit scan -V -r $REF -o $V/run $V/bams > /dev/null 2>&1
+check "scan -V: stored in the run"                      bash -c "[ \"\$(. $V/run/cramit.conf; echo \$CHECK_TAG_VALUES)\" = 1 ]"
+check "scan -V: named in the summary"                   grep -q 'tag values: checked over every record' $V/run/scan_summary.txt
+cramit submit -n $V/run > $V/sub.out 2>&1
+check "submit -n: the plan names it"                    grep -q 'tag values' $V/sub.out
+cramit run -t 1 $V/run > /dev/null 2>&1
+check "run: takes -V from the run"                      grep -q 'aux tag values match' $V/run/samples/$(key $V/bams/umi.bam)/convert.log
+
+# -V and --remove-tag together: a tag dropped on purpose is not a difference
+R=$D/tagval2; mkdir -p $R/bams
+S view -h $D/other.bam | awk 'BEGIN{OFS="\t"} /^@/{print;next}
+    { b = ""; for (i = 1; i <= length($10); i++) b = b "C"
+      print $0, "RX:Z:ACGTACGT", "BI:Z:" b }' | S view -b -o $R/bams/both.bam -
+cramit convert -V -x BI -r $REF -o $R/out -l $R/l1 -t 1 $R/bams/both.bam > /dev/null 2>&1; rc=$?
+check "-V with --remove-tag: the dropped tag is excluded" bash -c "[ $rc -eq 0 ] && grep -q 'aux tag values match' $R/l1/convert.log"
+check "-V with --remove-tag: BI really is gone"           bash -c "[ \"\$(samtools view -T $REF $R/out/both.cram 2>/dev/null | grep -c 'BI:Z:')\" = 0 ]"
+check "-V with --remove-tag: RX really is kept"           bash -c "[ \"\$(samtools view -T $REF $R/out/both.cram 2>/dev/null | grep -c 'RX:Z:')\" = \"\$(samtools view -c $R/bams/both.bam 2>/dev/null)\" ]"
+fi
 
 echo "== command line"
 check "cramit help"                                     cramit help

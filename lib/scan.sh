@@ -5,6 +5,11 @@
 #   -r REF   reference FASTA the BAMs were aligned to (one reference per run)
 #   -o RUN   run directory to create: lists, logs and progress live here
 #   -j JOBS  BAMs checked in parallel (default 8)
+#   -V, --check-tag-values
+#            also prove every aux tag VALUE survived, for every BAM of the run
+#            (off by default; about 70% more CPU per BAM). Applies
+#            to BAMs converted from now on; it can be turned on or off between
+#            runs of `cramit run`.
 #   -x TAGS, --remove-tag TAGS
 #            drop these aux tags from every CRAM of this run, e.g. -x BI,BD
 #            (default: keep every tag). The setting is stored in the run, so
@@ -27,12 +32,12 @@
 set -euo pipefail
 source "$CRAMIT_HOME/lib/common.sh"
 
-REF=""; RUN_ARG=""; JOBS=8; REMOVE_TAGS=""
-expand_remove_tag "$@"; set -- ${CRAMIT_ARGV[@]+"${CRAMIT_ARGV[@]}"}
-while getopts "r:o:j:x:h" opt; do
+REF=""; RUN_ARG=""; JOBS=8; REMOVE_TAGS=""; CHECK_TAG_VALUES=0
+expand_long_opts "$@"; set -- ${CRAMIT_ARGV[@]+"${CRAMIT_ARGV[@]}"}
+while getopts "r:o:j:x:Vh" opt; do
     case $opt in
         r) REF="$OPTARG" ;; o) RUN_ARG="$OPTARG" ;; j) JOBS="$OPTARG" ;;
-        x) REMOVE_TAGS="$OPTARG" ;;
+        x) REMOVE_TAGS="$OPTARG" ;; V) CHECK_TAG_VALUES=1 ;;
         h) show_usage "$0" ;; *) show_usage "$0" 1 ;;
     esac
 done
@@ -49,6 +54,7 @@ if [ -n "$REMOVE_TAGS" ]; then
     REMOVE_TAGS=$(check_tags "$REMOVE_TAGS")
     check_remove_tag_support
 fi
+[ "$CHECK_TAG_VALUES" -eq 0 ] || check_remove_tag_support
 
 if [ -f "$RUN/cramit.conf" ]; then
     OLD_REF=$(source "$RUN/cramit.conf"; echo "$REF")
@@ -158,7 +164,8 @@ rm -f "$RUN/.found"
   awk -F'\t' -v OFS='\t' '$1=="OK"{c=$8; sub(/\.bam$/, ".cram", c); print $7, $8, c}' "$RUN/.checked"; } > "$RUN/samples.tsv"
 awk -F'\t' -v OFS='\t' '$1!="OK"{print $1, $2, $8}' "$RUN/.checked" > "$RUN/attention.txt"
 rm -f "$RUN/.checked"
-{ printf 'REF=%q\n' "$REF"; printf 'REMOVE_TAGS=%q\n' "$REMOVE_TAGS"; } > "$RUN/cramit.conf"
+{ printf 'REF=%q\n' "$REF"; printf 'REMOVE_TAGS=%q\n' "$REMOVE_TAGS"
+  printf 'CHECK_TAG_VALUES=%d\n' "$CHECK_TAG_VALUES"; } > "$RUN/cramit.conf"
 
 # ── Summary ───────────────────────────────────────────────────
 NOK=$(( $(wc -l < "$RUN/samples.tsv") - 1 ))
@@ -168,6 +175,7 @@ NOK=$(( $(wc -l < "$RUN/samples.tsv") - 1 ))
     echo "  BAMs found $WHERE: $N ($(human_bytes "$(awk -F'\t' 'NR>1{s+=$5} END{printf "%d", s}' "$RUN/preflight.tsv")"))"
     echo "  reference: $REF"
     [ -z "$REMOVE_TAGS" ] || echo "  remove tags: $REMOVE_TAGS    (dropped from every CRAM — deleting the BAMs later discards them for good)"
+    [ "$CHECK_TAG_VALUES" -eq 0 ] || echo "  tag values: checked over every record (-V) — slower, and worth it when the tags carry data"
     echo ""
     echo "  ready to convert: $NOK    → $RUN/samples.tsv"
     echo "  set aside:        $(wc -l < "$RUN/attention.txt")    → $RUN/attention.txt"

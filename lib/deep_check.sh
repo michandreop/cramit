@@ -40,7 +40,7 @@ set -uo pipefail
 source "$CRAMIT_HOME/lib/common.sh"
 
 REF=""; N=0; EX=3; RMTAGS=""; RM_SET=0
-expand_remove_tag "$@"; set -- ${CRAMIT_ARGV[@]+"${CRAMIT_ARGV[@]}"}
+expand_long_opts "$@"; set -- ${CRAMIT_ARGV[@]+"${CRAMIT_ARGV[@]}"}
 while getopts "r:n:e:x:h" opt; do
     case $opt in
         r) REF="$OPTARG" ;; n) N="$OPTARG" ;; e) EX="$OPTARG" ;;

@@ -142,8 +142,8 @@ BAM.
 **Before a CRAM is kept**, the BAM and the CRAM must give identical
 `samtools flagstat` output and identical `samtools stats` checksums over every
 read name, sequence and base quality, and every aux tag the BAM carries must
-have reached the CRAM. If anything differs, the CRAM is discarded and the BAM
-is left alone.
+have reached the CRAM (with `-V`, their values too). If anything differs, the
+CRAM is discarded and the BAM is left alone.
 
 **Before a BAM is deleted**, all of these must hold:
 
@@ -158,13 +158,26 @@ CRAM but are not part of the checksum. What cramit does check, on every BAM,
 is that no tag **type** disappeared: it compares the tags found in the first
 100,000 records of the BAM and of the CRAM — the same reads, since the CRAM
 holds them in the same order — and fails with `tags_lost` if the BAM has a tag
-(a UMI `RX`, methylation `MM`/`ML`, …) that the CRAM does not. That catches a
-whole class of silent loss cheaply; it does not catch a tag whose value
-changed. For that, `cramit deep-check` compares every tag of every record for
-a BAM you pick.
+(a UMI `RX`, methylation `MM`/`ML`, …) that the CRAM does not.
+
+To check tag **values** too, add `--check-tag-values` (`-V`) to `scan` or
+`convert`:
+
+```bash
+cramit scan -V -r ref.fa.gz -o RUN /data/bams
+```
+
+It digests every record's tags on both sides, so it catches one changed base
+in one UMI among millions of reads — which `flagstat` and the `samtools stats`
+checksums cannot see at all. The digest is taken from the stream the stats
+already come from, so neither file is read twice: it costs about 40% more
+wall-clock and 70% more CPU. `MD` and `NM` are left out, because a CRAM reader
+invents them for reads that had none. Off by default; worth it when the tags
+carry data you cannot regenerate — UMIs, duplex consensus, methylation.
+`deep-check` is still what tells you *which* records differ.
 
 Tags you asked cramit to drop with
-[`--remove-tag`](#dropping-aux-tags-optional) are excluded from that check,
+[`--remove-tag`](#dropping-aux-tags-optional) are excluded from both checks,
 and checked the other way round: they must be *absent*.
 
 ## Dropping aux tags (optional)
